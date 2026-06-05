@@ -5,11 +5,16 @@ Servicio de Emergencias — CU04, CU14, CU15
   CU15: Gestionar solicitud taller (taller — aceptar/rechazar/actualizar estado)
 """
 import datetime
+import logging
 from fastapi import HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
 
 from app.models.emergencia import Emergencia
+from app.core.socket_manager import manager
+from app.schemas.ws_events import WSEvent
+
+logger = logging.getLogger(__name__)
 from app.models.historial_estado import HistorialEstado
 from app.models.estado import Estado
 from app.models.vehiculo import Vehiculo
@@ -294,6 +299,25 @@ async def actualizar_estado_emergencia(
     db.add(nuevo_historial)
     await db.flush()
 
+    # ── Evento WebSocket ──────────────────────────────────────────
+    try:
+        estado_nombre = (
+            await db.execute(select(Estado.nombre).where(Estado.id == data.idEstado))
+        ).scalar()
+        if emergencia.tenant_id:
+            await manager.publish_to_incident(
+                emergencia.tenant_id,
+                emergencia_id,
+                WSEvent.ESTADO_CAMBIO,
+                {
+                    "emergencia_id": emergencia_id,
+                    "nuevo_estado": estado_nombre,
+                    "id_estado": data.idEstado,
+                },
+            )
+    except Exception as ws_err:
+        logger.warning("WS emit error en actualizar_estado: %s", ws_err)
+
     # NOTIFICACIÓN AL CLIENTE (CU12)
     try:
         # Obtener nombre del nuevo estado para el mensaje
@@ -455,8 +479,29 @@ async def asignar_emergencia_taller(emergencia_id: int, taller_cod: str, tecnico
     db.add(historial)
         
     await db.commit()
-    # Refrescamos para tener los datos del objeto actualizados tras el commit
     await db.refresh(emergencia)
+
+    # ── Evento WebSocket: taller asignado ─────────────────────────
+    try:
+        if emergencia.tenant_id:
+            await manager.publish_to_incident(
+                emergencia.tenant_id,
+                emergencia_id,
+                WSEvent.TALLER_ASIGNADO,
+                {
+                    "emergencia_id": emergencia_id,
+                    "taller_cod": taller_cod,
+                    "tecnicos_ids": tecnicos_ids,
+                },
+            )
+            # Notificar también al canal del tenant (para dashboard admin)
+            await manager.publish_to_tenant(
+                emergencia.tenant_id,
+                WSEvent.TALLER_ASIGNADO,
+                {"emergencia_id": emergencia_id, "taller_cod": taller_cod},
+            )
+    except Exception as ws_err:
+        logger.warning("WS emit error en asignar_emergencia: %s", ws_err)
 
     # 5. NOTIFICACIÓN AL CLIENTE (CU12)
     try:

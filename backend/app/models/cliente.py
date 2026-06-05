@@ -14,6 +14,10 @@ class Cliente(Base):
     fcm_token = Column(String(512), nullable=True)
     stripe_customer_id = Column(String(255), nullable=True)
 
+    # Multi-tenant
+    tenant_id = Column(Integer, ForeignKey("tenant.id"), nullable=True, index=True)
+
     # Relaciones
+    tenant = relationship("Tenant", back_populates="clientes")
     vehiculos = relationship("Vehiculo", back_populates="cliente")
     emergencias = relationship("Emergencia", back_populates="cliente")

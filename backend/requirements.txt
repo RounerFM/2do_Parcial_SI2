@@ -20,3 +20,5 @@ questionary>=2.1.1
 stripe>=8.0.0
 fpdf2>=2.8.7
 firebase-admin>=6.5.0
+# Redis para WebSockets Pub/Sub escalables
+redis>=5.0.0
