@@ -4,6 +4,7 @@ class AuthResponse {
   final String rol;
   final int userId;
   final String? taller;
+  final int? tenantId;
 
   AuthResponse({
     required this.accessToken,
@@ -11,9 +12,9 @@ class AuthResponse {
     required this.rol,
     required this.userId,
     this.taller,
+    this.tenantId,
   });
 
-  /// Inicializa el objeto a partir del JSON devuelto por el backend.
   factory AuthResponse.fromJson(Map<String, dynamic> json) {
     return AuthResponse(
       accessToken: json['access_token'] as String,
@@ -21,6 +22,7 @@ class AuthResponse {
       rol: json['rol'] as String,
       userId: json['user_id'] as int,
       taller: json['taller'] as String?,
+      tenantId: json['tenant_id'] as int?,
     );
   }
 }

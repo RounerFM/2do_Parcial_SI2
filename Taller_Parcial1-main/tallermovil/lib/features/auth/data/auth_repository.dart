@@ -28,6 +28,7 @@ class AuthRepository {
       codTaller: authResponse.taller ?? '',
       rol: authResponse.rol,
       userId: authResponse.userId,
+      tenantId: authResponse.tenantId,
     );
   }
 

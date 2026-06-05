@@ -6,6 +6,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:path_provider/path_provider.dart';
 import '../../../../core/network/api_client.dart';
+import '../../../../core/network/socket_service.dart';
 import '../../../../core/storage/local_storage.dart';
 import '../../../../core/theme/app_colors.dart';
 import '../../../../shared/components/cards/t_card.dart';
@@ -15,7 +16,7 @@ import '../../../../shared/components/typography/t_text.dart';
 import '../../../../shared/components/buttons/t_button.dart';
 import '../../../../shared/components/loaders/t_loader.dart';
 import '../../../chat/ui/chat_view.dart';
-import '../../../payments/views/payment_selection_view.dart';
+import '../../../cotizaciones/cotizacion_detail_view.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 class EmergencyDetailView extends StatefulWidget {
@@ -34,34 +35,38 @@ class _EmergencyDetailViewState extends State<EmergencyDetailView> {
   Map<String, dynamic> _emergencyData = {};
   bool _isLoading = true;
 
-  StreamSubscription? _socketSubscription;
+  // GPS en tiempo real del taller
+  LatLng? _tallerLocation;
+  StreamSubscription? _wsSubscription;
+  final MapController _mapController = MapController();
+
+  // Cotización
+  bool _hasCotizacion = false;
+  String _estadoCotizacion = 'pendiente';
+
+  late final ApiClient _apiClient;
 
   @override
   void initState() {
     super.initState();
+    _apiClient = ApiClient(localStorage: LocalStorage());
     _emergencyData = widget.emergency;
     _audioPlayer.onPlayerStateChanged.listen((state) {
-      if (mounted) {
-        setState(() {
-          isPlaying = state == PlayerState.playing;
-        });
-      }
+      if (mounted) setState(() => isPlaying = state == PlayerState.playing);
     });
-
     _refreshData();
   }
 
-
   Future<void> _refreshData() async {
     try {
-      final storage = LocalStorage();
-      final apiClient = ApiClient(localStorage: storage);
-      final response = await apiClient.dio.get('/emergencias/${widget.emergency['id']}');
+      final resp = await _apiClient.dio.get('/emergencias/${widget.emergency['id']}');
       if (mounted) {
         setState(() {
-          _emergencyData = response.data;
+          _emergencyData = resp.data;
           _isLoading = false;
         });
+        _connectWebSocket();
+        _checkCotizacion();
       }
     } catch (e) {
       debugPrint('Error refreshing emergency: $e');
@@ -69,9 +74,153 @@ class _EmergencyDetailViewState extends State<EmergencyDetailView> {
     }
   }
 
+  Future<void> _connectWebSocket() async {
+    final storage = LocalStorage();
+    final tenantId = await storage.getTenantId();
+    final emergencyId = _emergencyData['id'] as int?;
+    if (tenantId == null || emergencyId == null) return;
+
+    await SocketService().connectToIncident(tenantId, emergencyId);
+
+    _wsSubscription = SocketService().stream.listen((msg) {
+      final event = msg['event'] as String?;
+      final data = msg['data'] as Map<String, dynamic>?;
+
+      if (event == 'gps_update' && data != null) {
+        final lat = (data['lat'] as num?)?.toDouble();
+        final lng = (data['lng'] as num?)?.toDouble();
+        if (lat != null && lng != null && mounted) {
+          setState(() => _tallerLocation = LatLng(lat, lng));
+          try {
+            _mapController.move(LatLng(lat, lng), 14);
+          } catch (_) {}
+        }
+      } else if (event == 'estado_cambio' && data != null) {
+        if (mounted) setState(() => _emergencyData['estado_actual'] = data['nuevo_estado']);
+      } else if (event == 'cotizacion_enviada') {
+        if (mounted) setState(() => _hasCotizacion = true);
+        _showCotizacionBanner();
+      } else if (event == 'pago_confirmado') {
+        if (mounted) _refreshData();
+      }
+    });
+  }
+
+  Future<void> _checkCotizacion() async {
+    try {
+      final resp = await _apiClient.dio.get('/cotizaciones/emergencia/${_emergencyData['id']}');
+      if (mounted) {
+        setState(() {
+          _hasCotizacion = true;
+          _estadoCotizacion = resp.data['estado'] as String? ?? 'pendiente';
+        });
+      }
+    } catch (_) {
+      // Sin cotización aún — normal
+    }
+  }
+
+  void _showCotizacionBanner() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: const Text('📋 El taller envió una cotización. Toca para verla.'),
+        backgroundColor: AppColors.primary,
+        duration: const Duration(seconds: 6),
+        action: SnackBarAction(
+          label: 'Ver',
+          textColor: Colors.white,
+          onPressed: _openCotizacion,
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openCotizacion() async {
+    final result = await Navigator.push<String>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => CotizacionDetailView(emergenciaId: _emergencyData['id'] as int),
+      ),
+    );
+    if (result != null && mounted) {
+      setState(() => _estadoCotizacion = result == 'aceptar' ? 'aceptada' : 'rechazada');
+      if (result == 'aceptar') _refreshData();
+    }
+  }
+
+  // ─── Mock Payment ────────────────────────────────────────────────
+
+  Future<void> _pagarConMockGateway() async {
+    final emergenciaId = _emergencyData['id'] as int;
+    try {
+      // Paso 1: crear orden
+      final ordenResp = await _apiClient.dio.post(
+        '/pagos/mock/crear-orden',
+        data: {'emergencia_id': emergenciaId},
+      );
+      final pagoId = ordenResp.data['pago_id'] as int;
+      final monto = ordenResp.data['monto'];
+
+      if (!mounted) return;
+
+      // Confirmar con el usuario
+      final confirmar = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: AppColors.surface,
+          title: TText.h3('Confirmar Pago'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TText.body('Monto a pagar:'),
+              TSpacing.verticalSmall(),
+              TText.h2('\$$monto', color: AppColors.primary),
+              TSpacing.verticalSmall(),
+              TText.label('Método: Tarjeta de crédito (simulado)'),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('CANCELAR')),
+            TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('PAGAR', style: TextStyle(color: AppColors.primary))),
+          ],
+        ),
+      );
+
+      if (confirmar != true || !mounted) return;
+
+      // Paso 2: procesar
+      final pagoResp = await _apiClient.dio.post(
+        '/pagos/mock/pagar',
+        data: {'pago_id': pagoId, 'metodo_pago': 'tarjeta_credito'},
+      );
+      final transactionId = pagoResp.data['transaction_id'] as String;
+
+      // Paso 3: confirmar
+      await _apiClient.dio.post(
+        '/pagos/mock/confirmar',
+        data: {'transaction_id': transactionId},
+      );
+
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('✅ Pago realizado correctamente'), backgroundColor: AppColors.success),
+        );
+        _refreshData();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error en el pago: $e'), backgroundColor: AppColors.danger),
+        );
+      }
+    }
+  }
+
   @override
   void dispose() {
-    _socketSubscription?.cancel();
+    _wsSubscription?.cancel();
+    SocketService().disconnect();
     _audioPlayer.dispose();
     super.dispose();
   }
@@ -79,55 +228,31 @@ class _EmergencyDetailViewState extends State<EmergencyDetailView> {
   String _fixUrl(String? url) {
     if (url == null) return '';
     if (url.startsWith('http')) return url;
-    // Si la URL empieza con / la quitamos para no duplicar
-    final cleanPath = url.startsWith('/') ? url.substring(1) : url;
-    return '${ApiClient.serverUrl}/$cleanPath';
+    final clean = url.startsWith('/') ? url.substring(1) : url;
+    return '${ApiClient.serverUrl}/$clean';
   }
 
   Future<void> _toggleAudio() async {
-    final audioUrl = widget.emergency['audio_url'];
+    final audioUrl = _emergencyData['audio_url'];
     if (audioUrl == null) return;
-
     final absoluteUrl = _fixUrl(audioUrl);
-    debugPrint('Preparando audio: $absoluteUrl');
-
     try {
-      if (isPlaying) {
-        await _audioPlayer.stop();
-        return;
-      }
-
-      // Estrategia: Descargar a temporal y reproducir (Más robusto que streaming HTTP en Android)
+      if (isPlaying) { await _audioPlayer.stop(); return; }
       final tempDir = await getTemporaryDirectory();
-      final fileName = absoluteUrl.split('/').last;
-      final file = File('${tempDir.path}/$fileName');
-
+      final file = File('${tempDir.path}/${absoluteUrl.split('/').last}');
       if (!await file.exists()) {
-        debugPrint('Descargando audio...');
-        final storage = LocalStorage();
-        final apiClient = ApiClient(localStorage: storage);
-        await apiClient.dio.download(absoluteUrl, file.path);
-        debugPrint('Descarga completada: ${file.path}');
+        await _apiClient.dio.download(absoluteUrl, file.path);
       }
-
       await _audioPlayer.play(DeviceFileSource(file.path));
     } catch (e) {
-      debugPrint('Error al procesar audio: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('No se pudo reproducir el audio: $e')),
-        );
-      }
+      debugPrint('Audio error: $e');
     }
   }
 
   @override
   Widget build(BuildContext context) {
     if (_isLoading) {
-      return Scaffold(
-        appBar: AppBar(title: const Text('Cargando...')),
-        body: const Center(child: TLoader()),
-      );
+      return Scaffold(appBar: AppBar(title: const Text('Cargando...')), body: const Center(child: TLoader()));
     }
 
     final e = _emergencyData;
@@ -135,77 +260,131 @@ class _EmergencyDetailViewState extends State<EmergencyDetailView> {
     final vehiculo = e['vehiculo'];
     final lat = e['latitud'] as double?;
     final lng = e['longitud'] as double?;
+    final estado = e['estado_actual']?.toString().toUpperCase() ?? 'PENDIENTE';
+    final pagado = e['pago']?['estado'] == 'COMPLETADO';
+    final mostrarPago = (['ATENDIDO', 'FINALIZADA'].contains(estado) || e['idPago'] != null) &&
+        (e['monto_pago'] ?? e['pago']?['monto']) != null;
 
     return Scaffold(
       appBar: AppBar(
         title: TText.h3('Detalle de Emergencia'),
         actions: [
-          if (['PENDIENTE', 'INICIADA'].contains(e['estado_actual']?.toString().toUpperCase()))
+          if (['PENDIENTE', 'INICIADA'].contains(estado))
             IconButton(
               icon: const Icon(Icons.cancel_outlined, color: AppColors.danger),
-              tooltip: 'Cancelar Reporte',
               onPressed: () async {
-                bool? confirm = await showDialog<bool>(
+                final ok = await showDialog<bool>(
                   context: context,
                   builder: (ctx) => AlertDialog(
                     backgroundColor: AppColors.surface,
                     title: TText.h3('Cancelar Reporte'),
-                    content: TText.body('¿Estás seguro de que deseas cancelar este reporte?'),
+                    content: TText.body('¿Confirmas la cancelación?'),
                     actions: [
                       TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('VOLVER')),
-                      TextButton(
-                        onPressed: () => Navigator.pop(ctx, true), 
-                        child: const Text('SÍ, CANCELAR', style: TextStyle(color: AppColors.danger))
-                      ),
+                      TextButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('CANCELAR', style: TextStyle(color: AppColors.danger))),
                     ],
                   ),
                 );
-                if (confirm == true) {
-                  try {
-                    final storage = LocalStorage();
-                    final apiClient = ApiClient(localStorage: storage);
-                    await apiClient.dio.delete('/emergencias/${e['id']}');
-                    if (mounted) {
-                      Navigator.pop(context, true); // Retornar true para refrescar home
-                    }
-                  } catch (e) {
-                    if (mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text('Error al cancelar: $e')),
-                      );
-                    }
-                  }
+                if (ok == true) {
+                  await _apiClient.dio.delete('/emergencias/${e['id']}');
+                  if (mounted) Navigator.pop(context, true);
                 }
               },
             ),
         ],
       ),
       body: SingleChildScrollView(
-        padding: const EdgeInsets.all(24.0),
+        padding: const EdgeInsets.all(24),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Encabezado de Estado
+            // Estado
             TCard(
-              child: Column(
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      TText.h2('Estado Actual'),
-                      _buildStatusBadge(e['estado_actual'] ?? 'PENDIENTE'),
-                    ],
-                  ),
-                  TSpacing.verticalSmall(),
-                  TText.body('Reportado el ${e['fecha']} a las ${e['hora']}'),
+                  TText.h2('Estado'),
+                  _buildStatusBadge(estado),
                 ],
               ),
             ),
-            TSpacing.verticalLarge(),
+            TSpacing.verticalMedium(),
 
-            // SECCIÓN DE PAGO (Solo si está finalizado y TIENE MONTO)
-            if ((['ATENDIDO', 'FINALIZADA'].contains(e['estado_actual']?.toString().toUpperCase()) || e['idPago'] != null) && (e['monto_pago'] ?? e['pago']?['monto']) != null) ...[
-              TText.h3('Factura y Pago del Servicio'),
+            // Banner cotización pendiente
+            if (_hasCotizacion && _estadoCotizacion == 'pendiente')
+              GestureDetector(
+                onTap: _openCotizacion,
+                child: TCard(
+                  color: AppColors.primary.withValues(alpha: 0.15),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.receipt_long, color: AppColors.primary),
+                      TSpacing.horizontalMedium(),
+                      Expanded(child: TText.body('Tienes una cotización pendiente. Toca para revisar.')),
+                      const Icon(Icons.chevron_right, color: AppColors.primary),
+                    ],
+                  ),
+                ),
+              ),
+            if (_hasCotizacion && _estadoCotizacion == 'pendiente') TSpacing.verticalMedium(),
+
+            // Mapa — estático o con tracking en tiempo real del taller
+            if (lat != null && lng != null) ...[
+              TText.h3('Ubicación'),
+              TSpacing.verticalSmall(),
+              TCard(
+                padding: 0,
+                child: SizedBox(
+                  height: 240,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: FlutterMap(
+                      mapController: _mapController,
+                      options: MapOptions(
+                        initialCenter: LatLng(lat, lng),
+                        initialZoom: 14,
+                      ),
+                      children: [
+                        TileLayer(
+                          urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                          userAgentPackageName: 'com.example.tallermovil',
+                        ),
+                        MarkerLayer(markers: [
+                          Marker(
+                            point: LatLng(lat, lng),
+                            width: 40, height: 40,
+                            child: const Icon(Icons.location_on, color: AppColors.danger, size: 40),
+                          ),
+                          if (_tallerLocation != null)
+                            Marker(
+                              point: _tallerLocation!,
+                              width: 40, height: 40,
+                              child: const Icon(Icons.car_repair, color: AppColors.primary, size: 36),
+                            ),
+                        ]),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              if (_tallerLocation != null) ...[
+                TSpacing.verticalSmall(),
+                TCard(
+                  child: Row(
+                    children: [
+                      const Icon(Icons.car_repair, color: AppColors.primary, size: 18),
+                      TSpacing.horizontalSmall(),
+                      TText.label('Taller en camino — ubicación en tiempo real'),
+                    ],
+                  ),
+                ),
+              ],
+              TSpacing.verticalLarge(),
+            ],
+
+            // Pago
+            if (mostrarPago) ...[
+              TText.h3('Factura y Pago'),
               TSpacing.verticalSmall(),
               TCard(
                 color: AppColors.successBg.withValues(alpha: 0.2),
@@ -215,83 +394,46 @@ class _EmergencyDetailViewState extends State<EmergencyDetailView> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        TText.body('Monto Total a Pagar:'),
-                        TText.h2('\$${e['monto_pago'] ?? e['pago']?['monto'] ?? '--.--'}'),
+                        TText.body('Total:'),
+                        TText.h2('\$${e['monto_pago'] ?? e['pago']?['monto']}'),
                       ],
                     ),
                     TSpacing.verticalSmall(),
-
-                    // MOSTRAR DETALLE FACTURA SI EXISTE
-                    if (e['pago'] != null && e['pago']['detalle_factura'] != null) ...[
-                      const Divider(color: AppColors.border),
-                      TSpacing.verticalSmall(),
-                      TText.h3('Detalle de Factura', color: AppColors.primary),
-                      TSpacing.verticalSmall(),
-                      ...((e['pago']['detalle_factura']['items'] as List?)?.map((item) {
-                        return Padding(
-                          padding: const EdgeInsets.only(bottom: 8.0),
+                    if (e['pago']?['detalle_factura']?['items'] != null)
+                      ...(e['pago']['detalle_factura']['items'] as List).map((item) =>
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 4),
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                              Expanded(
-                                child: Text(
-                                  '${item['cantidad']}x ${item['descripcion']}',
-                                  style: const TextStyle(color: Colors.white, fontSize: 14),
-                                ),
-                              ),
-                              Text(
-                                '\$${item['total']}',
-                                style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.bold),
-                              ),
+                              Expanded(child: Text('${item['cantidad']}x ${item['descripcion']}', style: const TextStyle(color: Colors.white70, fontSize: 12))),
+                              Text('\$${item['total']}', style: const TextStyle(color: Colors.white, fontSize: 12)),
                             ],
                           ),
-                        );
-                      }) ?? []),
-                      const Divider(color: AppColors.border),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text('Subtotal:', style: TextStyle(color: AppColors.textMuted, fontSize: 12)),
-                          Text('\$${e['pago']['detalle_factura']['subtotal']}', style: const TextStyle(color: AppColors.textMuted, fontSize: 12)),
-                        ],
+                        )
                       ),
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          const Text('Impuestos:', style: TextStyle(color: AppColors.textMuted, fontSize: 12)),
-                          Text('\$${e['pago']['detalle_factura']['impuestos']}', style: const TextStyle(color: AppColors.textMuted, fontSize: 12)),
-                        ],
+                    TSpacing.verticalMedium(),
+                    if (pagado) ...[
+                      const Icon(Icons.check_circle, color: AppColors.success, size: 40),
+                      TSpacing.verticalSmall(),
+                      Center(child: TText.h3('SERVICIO PAGADO')),
+                    ] else ...[
+                      TButton(
+                        label: 'Pagar ahora',
+                        icon: Icons.payment,
+                        variant: TButtonVariant.primary,
+                        onPressed: _pagarConMockGateway,
                       ),
-                      TSpacing.verticalMedium(),
+                      TSpacing.verticalSmall(),
                       TButton(
                         label: 'Descargar Factura PDF',
                         icon: Icons.picture_as_pdf,
                         variant: TButtonVariant.outline,
                         onPressed: () async {
                           final url = Uri.parse('${ApiClient.baseUrl}/facturacion/${e['id']}/pdf');
-                          if (await canLaunchUrl(url)) {
-                            await launchUrl(url, mode: LaunchMode.externalApplication);
-                          } else {
-                            if (context.mounted) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(content: Text('No se pudo abrir el enlace del PDF')),
-                              );
-                            }
-                          }
+                          if (await canLaunchUrl(url)) launchUrl(url, mode: LaunchMode.externalApplication);
                         },
                       ),
-                      TSpacing.verticalMedium(),
-                    ],
-
-                    if (e['pago']?['estado'] == 'COMPLETADO') ...[
-                      const Icon(Icons.check_circle, color: AppColors.success, size: 48),
-                      TSpacing.verticalSmall(),
-                      Center(child: TText.h3('SERVICIO PAGADO')),
-                      Center(child: TText.body('El pago se realizó correctamente.')),
-                    ] else ...[
-                      Center(child: TText.label('El servicio ha finalizado. Por favor, procede al pago.')),
-                      TSpacing.verticalMedium(),
-                      _PaymentButton(emergency: e),
                     ],
                   ],
                 ),
@@ -299,30 +441,28 @@ class _EmergencyDetailViewState extends State<EmergencyDetailView> {
               TSpacing.verticalLarge(),
             ],
 
-            // Información del Vehículo
-            TText.h3('Vehículo Afectado'),
+            // Vehículo
+            TText.h3('Vehículo'),
             TSpacing.verticalSmall(),
             TCard(
               child: Row(
                 children: [
                   const Icon(Icons.directions_car, color: AppColors.primary, size: 32),
                   TSpacing.horizontalMedium(),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        TText.h3(vehiculo != null ? '${vehiculo['marca']} ${vehiculo['modelo']}' : 'N/A'),
-                        TText.label('Placa: ${e['placaVehiculo']}'),
-                      ],
-                    ),
-                  ),
+                  Expanded(child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      TText.h3(vehiculo != null ? '${vehiculo['marca']} ${vehiculo['modelo']}' : 'N/A'),
+                      TText.label('Placa: ${e['placaVehiculo']}'),
+                    ],
+                  )),
                 ],
               ),
             ),
             TSpacing.verticalLarge(),
 
-            // Descripción y Multimedia
-            TText.h3('Evidencia Enviada'),
+            // Evidencia / audio
+            TText.h3('Evidencia'),
             TSpacing.verticalSmall(),
             TCard(
               child: Column(
@@ -332,7 +472,7 @@ class _EmergencyDetailViewState extends State<EmergencyDetailView> {
                   if (e['audio_url'] != null) ...[
                     TSpacing.verticalMedium(),
                     TButton(
-                      label: isPlaying ? 'Detener Audio' : 'Escuchar mi Reporte',
+                      label: isPlaying ? 'Detener Audio' : 'Escuchar Reporte',
                       icon: isPlaying ? Icons.stop : Icons.play_arrow,
                       onPressed: _toggleAudio,
                       variant: TButtonVariant.outline,
@@ -347,22 +487,16 @@ class _EmergencyDetailViewState extends State<EmergencyDetailView> {
                       child: ListView.builder(
                         scrollDirection: Axis.horizontal,
                         itemCount: (e['evidencias'] as List).length,
-                        itemBuilder: (context, index) {
-                          final imgUrl = _fixUrl(e['evidencias'][index]['direccion']);
+                        itemBuilder: (ctx, i) {
+                          final imgUrl = _fixUrl(e['evidencias'][i]['direccion']);
                           return Container(
                             margin: const EdgeInsets.only(right: 8),
                             width: 100,
-                            decoration: BoxDecoration(
-                              color: AppColors.neutral100,
-                              borderRadius: BorderRadius.circular(8),
-                            ),
+                            decoration: BoxDecoration(color: AppColors.neutral100, borderRadius: BorderRadius.circular(8)),
                             child: ClipRRect(
                               borderRadius: BorderRadius.circular(8),
-                              child: Image.network(
-                                imgUrl,
-                                fit: BoxFit.cover,
-                                errorBuilder: (context, error, stackTrace) => const Icon(Icons.broken_image),
-                              ),
+                              child: Image.network(imgUrl, fit: BoxFit.cover,
+                                errorBuilder: (_, __, ___) => const Icon(Icons.broken_image)),
                             ),
                           );
                         },
@@ -374,93 +508,35 @@ class _EmergencyDetailViewState extends State<EmergencyDetailView> {
             ),
             TSpacing.verticalLarge(),
 
-            // Minimapa
-            if (lat != null && lng != null) ...[
-              TText.h3('Ubicación del Reporte'),
-              TSpacing.verticalSmall(),
-              TCard(
-                padding: 0,
-                child: Column(
-                  children: [
-                    SizedBox(
-                      height: 200,
-                      child: ClipRRect(
-                        borderRadius: const BorderRadius.vertical(top: Radius.circular(12)),
-                        child: FlutterMap(
-                          options: MapOptions(
-                            initialCenter: LatLng(lat, lng),
-                            initialZoom: 15.0,
-                          ),
-                          children: [
-                            TileLayer(
-                              urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-                              userAgentPackageName: 'com.example.tallermovil',
-                            ),
-                            MarkerLayer(
-                              markers: [
-                                Marker(
-                                  point: LatLng(lat, lng),
-                                  width: 40,
-                                  height: 40,
-                                  child: const Icon(Icons.location_on, color: AppColors.danger, size: 40),
-                                ),
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    Padding(
-                      padding: const EdgeInsets.all(12.0),
-                      child: Row(
-                        children: [
-                          const Icon(Icons.map_outlined, size: 16, color: AppColors.textMuted),
-                          TSpacing.horizontalSmall(),
-                          Expanded(child: TText.label(e['direccion'] ?? 'Ubicación GPS')),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              TSpacing.verticalLarge(),
-            ],
-
-            // Resumen IA (Si existe)
+            // Análisis IA
             if (resIA != null) ...[
-              TText.h3('Análisis Inteligente (IA)'),
+              TText.h3('Análisis IA'),
               TSpacing.verticalSmall(),
               TCard(
                 color: AppColors.primary900.withValues(alpha: 0.2),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Row(
-                      children: [
-                        const Icon(Icons.auto_awesome, color: AppColors.primary, size: 20),
-                        TSpacing.horizontalSmall(),
-                        TText.h3('Diagnóstico Preliminar'),
-                      ],
-                    ),
+                    Row(children: [
+                      const Icon(Icons.auto_awesome, color: AppColors.primary, size: 20),
+                      TSpacing.horizontalSmall(),
+                      TText.h3('Diagnóstico'),
+                    ]),
                     TSpacing.verticalSmall(),
-                    TText.body(resIA['resumen'] ?? 'Analizando...'),
+                    TText.body(resIA['resumen'] ?? ''),
                   ],
                 ),
               ),
             ],
-            TSpacing.verticalXLarge(),
+            const SizedBox(height: 100),
           ],
         ),
       ),
       floatingActionButton: FloatingActionButton.extended(
-        onPressed: () {
-          Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (_) => ChatView(emergenciaId: e['id']),
-            ),
-          );
-        },
+        onPressed: () => Navigator.push(
+          context,
+          MaterialPageRoute(builder: (_) => ChatView(emergenciaId: e['id'] as int)),
+        ),
         backgroundColor: AppColors.primary,
         icon: const Icon(Icons.chat_bubble, color: Colors.white),
         label: const Text('Chat con Taller', style: TextStyle(color: Colors.white)),
@@ -469,74 +545,16 @@ class _EmergencyDetailViewState extends State<EmergencyDetailView> {
   }
 
   Widget _buildStatusBadge(String status) {
-    switch (status.toUpperCase()) {
-      case 'PENDIENTE':
-        return TBadge.warning('Pendiente');
-      case 'ASIGNADO':
-        return TBadge.info('Asignado');
-      case 'EN PROCESO':
-        return TBadge.info('En Proceso');
+    switch (status) {
+      case 'PENDIENTE': return TBadge.warning('Pendiente');
+      case 'ASIGNADO': return TBadge.info('Asignado');
+      case 'EN PROCESO': return TBadge.info('En Proceso');
+      case 'EN_CAMINO': return TBadge.info('En Camino');
       case 'FINALIZADA':
       case 'COMPLETADO':
-      case 'ATENDIDO':
-        return TBadge.success('Finalizado');
-      case 'CANCELADO':
-        return TBadge.error('Cancelado');
-      default:
-        return TBadge.info(status);
+      case 'ATENDIDO': return TBadge.success('Finalizado');
+      case 'CANCELADO': return TBadge.error('Cancelado');
+      default: return TBadge.info(status);
     }
-  }
-}
-
-class _PaymentButton extends StatefulWidget {
-  final Map<String, dynamic> emergency;
-  const _PaymentButton({required this.emergency});
-
-  @override
-  State<_PaymentButton> createState() => _PaymentButtonState();
-}
-
-class _PaymentButtonState extends State<_PaymentButton> {
-  bool _isPaying = false;
-
-  @override
-  Widget build(BuildContext context) {
-    final e = widget.emergency;
-    return TButton(
-      label: 'Pagar ahora con Stripe',
-      icon: Icons.payment,
-      isLoading: _isPaying,
-      onPressed: _isPaying ? null : () async {
-        final montoStr = e['monto_pago'] ?? e['pago']?['monto'] ?? '0';
-        final double monto = double.tryParse(montoStr.toString()) ?? 0.0;
-        
-        if (monto <= 0) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text('El monto debe ser mayor a 0')),
-          );
-          return;
-        }
-
-        setState(() => _isPaying = true);
-        try {
-          final result = await Navigator.push(
-            context,
-            MaterialPageRoute(
-              builder: (_) => PaymentSelectionView(
-                emergenciaId: e['id'],
-                monto: monto,
-              ),
-            ),
-          );
-
-          if (result == true && mounted) {
-            Navigator.pop(context, true); 
-          }
-        } finally {
-          if (mounted) setState(() => _isPaying = false);
-        }
-      },
-      variant: TButtonVariant.primary,
-    );
   }
 }

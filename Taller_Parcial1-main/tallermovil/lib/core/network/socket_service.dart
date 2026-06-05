@@ -14,88 +14,152 @@ class SocketService {
   final _controller = StreamController<Map<String, dynamic>>.broadcast();
   bool _isConnected = false;
   Timer? _reconnectTimer;
+  Timer? _heartbeatTimer;
   int _retryCount = 0;
-  static const int maxRetries = 3;
+  static const int _maxRetries = 10;
+  static const int _heartbeatSeconds = 25;
+
+  String? _currentPath;
+  String? _currentToken;
 
   Stream<Map<String, dynamic>> get stream => _controller.stream;
   bool get isConnected => _isConnected;
 
+  // ─── Conexiones tenant-aware ────────────────────────────────────
+
+  Future<void> connectToIncident(int tenantId, int incidentId) async {
+    final storage = LocalStorage();
+    final token = await storage.getToken();
+    if (token == null) return;
+    _connectWithToken('/api/v1/ws/incidente/$tenantId/$incidentId', token);
+  }
+
+  Future<void> connectToTenant(int tenantId) async {
+    final storage = LocalStorage();
+    final token = await storage.getToken();
+    if (token == null) return;
+    _connectWithToken('/api/v1/ws/tenant/$tenantId', token);
+  }
+
+  // ─── Conexión legada por userId (compatibilidad) ────────────────
+
   Future<void> connect() async {
-    // Si ya estamos conectados o intentando conectar, no hacer nada
-    if (_isConnected || (_reconnectTimer?.isActive ?? false)) return;
-    
     final storage = LocalStorage();
     final userId = await storage.getUserId();
-    
-    if (userId == null) {
-      debugPrint('SocketService: No UserID found.');
-      return;
-    }
+    if (userId == null) return;
+    _connectWithToken('/api/v1/ws/$userId', null);
+  }
 
-    final wsUrl = ApiClient.serverUrl.replaceFirst('http', 'ws');
-    final url = '$wsUrl/api/v1/ws/$userId';
+  // ─── Núcleo de conexión ─────────────────────────────────────────
 
-    debugPrint('SocketService: Attempting connection to $url (Retry: $_retryCount)');
+  void _connectWithToken(String path, String? token) {
+    _clearTimers();
+
+    if (_isConnected && _currentPath == path) return;
+    _closeChannel();
+
+    _currentPath = path;
+    _currentToken = token;
+    _retryCount = 0;
+    _doConnect();
+  }
+
+  void _doConnect() {
+    final wsBase = ApiClient.serverUrl.replaceFirst('http', 'ws');
+    final query = _currentToken != null ? '?token=${Uri.encodeComponent(_currentToken!)}' : '';
+    final url = '$wsBase$_currentPath$query';
+
+    debugPrint('SocketService: connecting → $_currentPath (retry $_retryCount)');
 
     try {
       _channel = WebSocketChannel.connect(Uri.parse(url));
-      
       _isConnected = true;
-      debugPrint('SocketService: Connected ✅');
-      
+      _startHeartbeat();
+
       _channel!.stream.listen(
-        (message) {
-          _retryCount = 0; // Reset retries on success
-          
+        (raw) {
+          _retryCount = 0;
           try {
-            final data = jsonDecode(message as String);
+            final data = jsonDecode(raw as String) as Map<String, dynamic>;
+            if (data['event'] == 'pong') return;
             _controller.add(data);
           } catch (e) {
-            debugPrint('SocketService: Error decoding message: $e');
+            debugPrint('SocketService: parse error $e');
           }
         },
-        onError: (error) {
-          debugPrint('SocketService: Error: $error');
-          _handleDisconnect();
-        },
-        onDone: () {
-          debugPrint('SocketService: Connection closed.');
-          _handleDisconnect();
-        },
+        onError: (_) => _handleDisconnect(),
+        onDone: () => _handleDisconnect(),
         cancelOnError: true,
       );
     } catch (e) {
-      debugPrint('SocketService: Failed to connect: $e');
+      debugPrint('SocketService: connect failed $e');
       _handleDisconnect();
     }
   }
 
   void _handleDisconnect() {
     _isConnected = false;
+    _clearTimers();
     _channel?.sink.close();
-    
-    if (_retryCount < maxRetries) {
+    if (_retryCount < _maxRetries && _currentPath != null) {
       _retryCount++;
-      _reconnect();
+      final delay = Duration(milliseconds: (1000 * (1 << _retryCount)).clamp(1000, 30000));
+      debugPrint('SocketService: reconnecting in ${delay.inSeconds}s (attempt $_retryCount)');
+      _reconnectTimer = Timer(delay, _doConnect);
     } else {
-      debugPrint('SocketService: Max retries reached. Stopping reconnection.');
+      debugPrint('SocketService: max retries reached');
     }
   }
 
-  void _reconnect() {
-    _reconnectTimer?.cancel();
-    debugPrint('SocketService: Reconnecting in 5 seconds...');
-    _reconnectTimer = Timer(const Duration(seconds: 5), () {
-      connect();
-    });
+  void _startHeartbeat() {
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = Timer.periodic(
+      const Duration(seconds: _heartbeatSeconds),
+      (_) => send({'event': 'ping'}),
+    );
   }
 
+  // ─── Envío ──────────────────────────────────────────────────────
+
+  void send(Map<String, dynamic> message) {
+    if (_isConnected) {
+      try {
+        _channel?.sink.add(jsonEncode(message));
+      } catch (e) {
+        debugPrint('SocketService: send error $e');
+      }
+    }
+  }
+
+  void sendGpsUpdate(double lat, double lng) {
+    send({'event': 'gps_update', 'data': {'lat': lat, 'lng': lng}});
+  }
+
+  // ─── Escuchar un evento específico ──────────────────────────────
+
+  Stream<Map<String, dynamic>> on(String event) {
+    return stream.where((m) => m['event'] == event);
+  }
+
+  // ─── Desconexión ────────────────────────────────────────────────
+
   void disconnect() {
-    debugPrint('SocketService: Manually disconnecting...');
-    _reconnectTimer?.cancel();
+    _currentPath = null;
+    _currentToken = null;
     _retryCount = 0;
+    _clearTimers();
+    _closeChannel();
+  }
+
+  void _clearTimers() {
+    _reconnectTimer?.cancel();
+    _heartbeatTimer?.cancel();
+  }
+
+  void _closeChannel() {
     _isConnected = false;
     _channel?.sink.close();
+    _channel = null;
   }
 
   void dispose() {

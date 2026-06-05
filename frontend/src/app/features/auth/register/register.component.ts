@@ -39,6 +39,20 @@ import { MapPickerComponent } from '../../../shared/ui/map-picker/map-picker.com
             <p class="text-muted">Configura tu perfil y tu primer taller</p>
           </div>
 
+          <!-- Aviso: sólo para taller/admin -->
+          <div style="background:#18181b;border:1px solid #854d0e;border-radius:6px;padding:12px 16px;margin-bottom:20px;display:flex;align-items:flex-start;gap:10px;">
+            <span style="color:#f59e0b;font-size:18px;">⚠️</span>
+            <div>
+              <div style="color:#fbbf24;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.1em;margin-bottom:4px;">
+                Este registro es para Talleres y Administradores
+              </div>
+              <div style="color:#a1a1aa;font-size:11px;">
+                Si eres <strong style="color:#fff">cliente</strong> que necesita asistencia vehicular, descarga la
+                <strong style="color:#f59e0b">app móvil PIAEV</strong> para registrarte y reportar emergencias.
+              </div>
+            </div>
+          </div>
+
           <form (ngSubmit)="onRegister()" #registerForm="ngForm" class="register-form">
             
             <div class="form-section-title">Información Personal</div>

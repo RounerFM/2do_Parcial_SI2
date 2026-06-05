@@ -48,12 +48,32 @@ import { ConfigService } from '../../../core/config/config.service';
               <lucide-icon name="message-square" size="14"></lucide-icon>
               Chat Directo
             </button>
+            <!-- Botones de cambio de estado -->
+            <button *ngIf="emergency?.idTaller === currentWorkshop && emergency?.estado_actual === 'ASIGNADO'"
+                    (click)="cambiarEstado('en_camino')"
+                    class="border border-amber-600 text-amber-400 hover:bg-amber-900/20 px-6 py-3 font-bold text-[9px] uppercase tracking-[.25em] transition-all flex items-center gap-2">
+              <lucide-icon name="truck" size="14"></lucide-icon>
+              En Camino
+            </button>
+            <button *ngIf="emergency?.idTaller === currentWorkshop && emergency?.estado_actual === 'EN_CAMINO'"
+                    (click)="cambiarEstado('en_atencion')"
+                    class="border border-cyan-600 text-cyan-400 hover:bg-cyan-900/20 px-6 py-3 font-bold text-[9px] uppercase tracking-[.25em] transition-all flex items-center gap-2">
+              <lucide-icon name="wrench" size="14"></lucide-icon>
+              En Atención
+            </button>
+            <!-- Enviar cotización -->
+            <button *ngIf="emergency?.idTaller === currentWorkshop && ['ASIGNADO','EN_CAMINO','EN_ATENCION'].includes(emergency?.estado_actual)"
+                    (click)="showCotizacionModal = true"
+                    class="border border-violet-700 text-violet-400 hover:bg-violet-900/20 px-6 py-3 font-bold text-[9px] uppercase tracking-[.25em] transition-all flex items-center gap-2">
+              <lucide-icon name="receipt" size="14"></lucide-icon>
+              Cotización
+            </button>
             <button *ngIf="emergency?.idTaller === currentWorkshop && emergency?.estado_actual !== 'CANCELADO'"
                     (click)="openFichaModal()"
                     class="border border-zinc-700 text-zinc-300 hover:text-primary hover:border-primary px-6 py-3 font-bold text-[9px] uppercase tracking-[.25em] transition-all">
               Editar Ficha
             </button>
-            <button *ngIf="emergency?.idTaller === currentWorkshop && (emergency?.estado_actual === 'ASIGNADO' || emergency?.estado_actual === 'EN_PROCESO')"
+            <button *ngIf="emergency?.idTaller === currentWorkshop && (emergency?.estado_actual === 'ASIGNADO' || emergency?.estado_actual === 'EN_PROCESO' || emergency?.estado_actual === 'EN_ATENCION')"
                     (click)="showPagoModal = true"
                     class="bg-emerald-600 text-white px-6 py-3 font-bold text-[9px] uppercase tracking-[.25em] transition-all hover:bg-emerald-500 shadow-lg">
               Finalizar
@@ -280,6 +300,57 @@ import { ConfigService } from '../../../core/config/config.service';
             <div class="p-6 space-y-4">
                <textarea [(ngModel)]="fichaEdit.resumen" rows="3" class="w-full bg-black border border-zinc-800 p-3 text-[11px]"></textarea>
                <button (click)="saveFicha()" class="w-full bg-primary py-4 font-bold text-[10px] uppercase">Guardar</button>
+            </div>
+         </div>
+      </div>
+
+      <!-- MODAL COTIZACIÓN (taller envía al cliente) -->
+      <div *ngIf="showCotizacionModal" class="fixed inset-0 z-[100] flex items-center justify-center p-6 bg-black/60 backdrop-blur-sm overflow-y-auto">
+         <div class="bg-zinc-950 border border-violet-900 w-full max-w-2xl my-8">
+            <div class="p-6 border-b border-zinc-900 flex justify-between items-center">
+               <h2 class="font-bold text-xs uppercase tracking-widest text-violet-400">Enviar Cotización al Cliente</h2>
+               <button (click)="showCotizacionModal = false"><lucide-icon name="x" size="18"></lucide-icon></button>
+            </div>
+            <div class="p-6 space-y-6">
+               <div class="flex justify-between items-center border-b border-zinc-900 pb-4">
+                  <div class="text-[11px] text-zinc-400">Items de la Cotización</div>
+                  <button (click)="addCotizacionItem()" class="px-4 py-2 bg-zinc-900 hover:bg-zinc-800 text-white text-[10px] uppercase tracking-widest font-bold">
+                    + Añadir Ítem
+                  </button>
+               </div>
+               <div class="space-y-3 max-h-[35vh] overflow-y-auto pr-2">
+                 <div *ngFor="let item of cotizacionItems; let i = index" class="flex gap-2 items-center p-3 border border-zinc-900 bg-black/50">
+                   <div class="flex-1 space-y-2">
+                     <input [(ngModel)]="item.descripcion" placeholder="Descripción del servicio o repuesto" class="w-full bg-transparent border-b border-zinc-800 p-2 text-sm outline-none focus:border-violet-500">
+                     <div class="flex gap-2">
+                       <input [(ngModel)]="item.cantidad" (ngModelChange)="calcCotizacionItem(item)" type="number" min="1" placeholder="Cant." class="w-1/4 bg-zinc-900 border border-zinc-800 p-2 text-xs outline-none text-center">
+                       <input [(ngModel)]="item.precio_unitario" (ngModelChange)="calcCotizacionItem(item)" type="number" min="0" placeholder="Precio Un." class="flex-1 bg-zinc-900 border border-zinc-800 p-2 text-xs outline-none text-right">
+                     </div>
+                   </div>
+                   <div class="w-24 text-right font-mono text-violet-400 font-bold p-2">$ {{ item.subtotal | number:'1.2-2' }}</div>
+                   <button (click)="removeCotizacionItem(i)" class="p-2 text-zinc-500 hover:text-red-500 transition-colors">
+                     <lucide-icon name="trash-2" size="16"></lucide-icon>
+                   </button>
+                 </div>
+               </div>
+               <div class="bg-black border border-zinc-900 p-4 space-y-2 font-mono text-xs">
+                 <div class="flex justify-between font-bold text-violet-400 text-lg">
+                   <span>Total Cotización:</span>
+                   <span>$ {{ cotizacionTotal | number:'1.2-2' }}</span>
+                 </div>
+               </div>
+               <div class="space-y-2">
+                 <label class="text-[10px] text-zinc-500 uppercase tracking-widest">Tiempo estimado de reparación (minutos)</label>
+                 <input [(ngModel)]="cotizacionTiempoMin" type="number" min="0" placeholder="Ej. 120" class="w-full bg-zinc-900 border border-zinc-800 p-3 text-sm outline-none text-white">
+               </div>
+               <div class="space-y-2">
+                 <label class="text-[10px] text-zinc-500 uppercase tracking-widest">Notas adicionales (opcional)</label>
+                 <textarea [(ngModel)]="cotizacionNotas" rows="2" class="w-full bg-zinc-900 border border-zinc-800 p-3 text-sm outline-none text-white resize-none"></textarea>
+               </div>
+               <button (click)="enviarCotizacion()" [disabled]="cotizacionItems.length === 0 || enviandoCotizacion"
+                       class="w-full bg-violet-700 disabled:bg-zinc-800 disabled:text-zinc-500 py-4 font-bold text-[10px] uppercase tracking-widest transition-colors hover:bg-violet-600">
+                 {{ enviandoCotizacion ? 'Enviando...' : 'Enviar Cotización al Cliente' }}
+               </button>
             </div>
          </div>
       </div>
@@ -795,5 +866,83 @@ export class EmergencyDetailComponent implements OnInit, OnDestroy {
       this.mediaRecorder.stop();
       this.isRecording = false;
     }
+  }
+
+  // ─── CAMBIO DE ESTADO ────────────────────────────────────────────
+  cambiarEstado(nuevoEstado: string) {
+    const endpointMap: Record<string, string> = {
+      'en_camino': 'en-camino',
+      'en_atencion': 'en-atencion',
+    };
+    const endpoint = endpointMap[nuevoEstado];
+    if (!endpoint || !this.emergency) return;
+
+    this.api.post(`/gestion-emergencia/${this.emergency.id}/${endpoint}`, {}).subscribe({
+      next: () => {
+        toast.success(`Estado actualizado: ${nuevoEstado.replace('_', ' ')}`);
+        this.loadDetail();
+      },
+      error: (err) => toast.error('Error al cambiar estado', { description: err.error?.detail })
+    });
+  }
+
+  // ─── COTIZACIÓN (taller envía al cliente) ────────────────────────
+  showCotizacionModal = false;
+  cotizacionItems: any[] = [];
+  cotizacionTotal = 0;
+  cotizacionTiempoMin: number | null = null;
+  cotizacionNotas = '';
+  enviandoCotizacion = false;
+
+  addCotizacionItem() {
+    this.cotizacionItems.push({ descripcion: '', cantidad: 1, precio_unitario: 0, subtotal: 0 });
+  }
+
+  removeCotizacionItem(index: number) {
+    this.cotizacionItems.splice(index, 1);
+    this.calcCotizacionTotal();
+  }
+
+  calcCotizacionItem(item: any) {
+    item.subtotal = (item.cantidad || 0) * (item.precio_unitario || 0);
+    this.calcCotizacionTotal();
+  }
+
+  calcCotizacionTotal() {
+    this.cotizacionTotal = this.cotizacionItems.reduce((acc, i) => acc + (i.subtotal || 0), 0);
+  }
+
+  enviarCotizacion() {
+    if (this.cotizacionItems.length === 0 || !this.emergency) return;
+    this.enviandoCotizacion = true;
+
+    const payload = {
+      emergencia_id: this.emergency.id,
+      items: this.cotizacionItems.map(i => ({
+        descripcion: i.descripcion,
+        cantidad: i.cantidad,
+        precio_unitario: i.precio_unitario,
+        subtotal: i.subtotal,
+      })),
+      monto_total: this.cotizacionTotal,
+      tiempo_estimado_min: this.cotizacionTiempoMin,
+      notas: this.cotizacionNotas || null,
+    };
+
+    this.api.post('/cotizaciones', payload).subscribe({
+      next: () => {
+        toast.success('Cotización enviada al cliente');
+        this.showCotizacionModal = false;
+        this.cotizacionItems = [];
+        this.cotizacionTotal = 0;
+        this.cotizacionTiempoMin = null;
+        this.cotizacionNotas = '';
+        this.enviandoCotizacion = false;
+      },
+      error: (err) => {
+        toast.error('Error al enviar cotización', { description: err.error?.detail });
+        this.enviandoCotizacion = false;
+      }
+    });
   }
 }

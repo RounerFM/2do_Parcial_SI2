@@ -16,20 +16,29 @@ class Emergencia(Base):
     fecha = Column(Date, nullable=False, server_default=func.current_date())
     hora = Column(Time, nullable=False)
 
-    # Claves foráneas (idTaller es nullable ahora hasta que alguien la tome)
+    # UUID local para sincronización offline (idempotencia)
+    local_uuid = Column(String(36), nullable=True, unique=True, index=True)
+
+    # Tiempo estimado de reparación (en minutos, lo pone el taller)
+    tiempo_estimado_min = Column(Integer, nullable=True)
+
+    # Claves foráneas
     idTaller = Column(String(10), ForeignKey("taller.cod"), nullable=True, index=True)
     idPrioridad = Column(Integer, ForeignKey("prioridad.id"), nullable=False)
     idCategoria = Column(Integer, ForeignKey("categoria_problema.id"), nullable=False)
     idCliente = Column(Integer, ForeignKey("cliente.id"), nullable=False, index=True)
     placaVehiculo = Column(String(20), ForeignKey("vehiculo.placa"), nullable=False, index=True)
-    idEstado = Column(Integer, ForeignKey("estado.id"), nullable=False, index=True, server_default="1") # 1 = INICIADA
+    idEstado = Column(Integer, ForeignKey("estado.id"), nullable=False, index=True, server_default="1")
 
     # Concurrencia/Mutex
     locked_by = Column(String(10), ForeignKey("taller.cod"), nullable=True)
     locked_at = Column(DateTime, nullable=True)
-    
+
     # Audio raw (Whisper source)
     audio_url = Column(String(500), nullable=True)
+
+    # Multi-tenant
+    tenant_id = Column(Integer, ForeignKey("tenant.id"), nullable=True, index=True)
 
     # Relaciones
     taller = relationship("Taller", back_populates="emergencias", foreign_keys=[idTaller])
@@ -42,9 +51,7 @@ class Emergencia(Base):
     evidencias = relationship("Evidencia", back_populates="emergencia", cascade="all, delete-orphan")
     historial = relationship("HistorialEstado", back_populates="emergencia", cascade="all, delete-orphan")
     resumen_ia = relationship("ResumenIA", back_populates="emergencia", uselist=False, cascade="all, delete-orphan")
-    
-    # Técnicos asignados (Muchos a Muchos)
     tecnicos_asignados = relationship("Tecnico", secondary="asignacion_tecnico_emergencia", back_populates="emergencias_asignadas")
-
     locker = relationship("Taller", foreign_keys=[locked_by])
     mensajes_chat = relationship("MensajeChat", back_populates="emergencia", cascade="all, delete-orphan")
+    cotizacion = relationship("Cotizacion", back_populates="emergencia", uselist=False, cascade="all, delete-orphan")

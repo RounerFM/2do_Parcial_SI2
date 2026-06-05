@@ -13,7 +13,12 @@ class Usuario(Base):
     contrasena = Column("contraseña", String(255), nullable=False)
     estado = Column(String(20), nullable=False, server_default="ACTIVO", default="ACTIVO")
     fcm_token = Column(String(512), nullable=True)
-    idTaller = Column(String(10), ForeignKey("taller.cod"), nullable=False, index=True)
+    idTaller = Column(String(10), ForeignKey("taller.cod"), nullable=True, index=True)
+
+    # Multi-tenant: "admin_tenant" | "admin_plataforma"
+    rol = Column(String(30), nullable=False, server_default="admin_tenant", default="admin_tenant")
+    tenant_id = Column(Integer, ForeignKey("tenant.id"), nullable=True, index=True)
 
     # Relaciones
     taller = relationship("Taller", back_populates="usuarios", foreign_keys=[idTaller])
+    tenant = relationship("Tenant", back_populates="usuarios")
